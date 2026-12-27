@@ -16,6 +16,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
@@ -26,12 +27,15 @@ import org.eclipse.core.filebuffers.FileBuffers;
 import org.eclipse.core.filebuffers.LocationKind;
 import org.eclipse.core.resources.IMarker;
 import org.eclipse.core.resources.IResource;
+import org.eclipse.core.resources.IWorkspace;
 import org.eclipse.core.resources.WorkspaceJob;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.NullProgressMonitor;
+import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Status;
+import org.eclipse.core.runtime.jobs.ISchedulingRule;
 import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
@@ -46,6 +50,7 @@ import org.eclipse.lsp4e.LSPEclipseUtils;
 import org.eclipse.lsp4e.LanguageServerPlugin;
 import org.eclipse.lsp4e.internal.ArrayUtil;
 import org.eclipse.lsp4j.Diagnostic;
+import org.eclipse.lsp4j.DiagnosticSeverity;
 import org.eclipse.lsp4j.PublishDiagnosticsParams;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.eclipse.ui.IEditorReference;
@@ -56,6 +61,17 @@ public class LSPDiagnosticsToMarkers implements Consumer<PublishDiagnosticsParam
 	public static final String LSP_DIAGNOSTIC = "lspDiagnostic"; //$NON-NLS-1$
 	public static final String LANGUAGE_SERVER_ID = "languageServerId"; //$NON-NLS-1$
 	public static final String LS_DIAGNOSTIC_MARKER_TYPE = "org.eclipse.lsp4e.diagnostic"; //$NON-NLS-1$
+	/**
+	 * Marker type for diagnostics with the severity Hint. It is a child of
+	 * {@link #LS_DIAGNOSTIC_MARKER_TYPE}.
+	 */
+	public static final String LS_DIAGNOSTIC_HINT_MARKER_TYPE = "org.eclipse.lsp4e.diagnostic.hint"; //$NON-NLS-1$
+	/**
+	 * Annotation type for diagnostics with the severity Hint. By default it shows
+	 * no icon in the vertical ruler, so a hint does not look like an info
+	 * diagnostic. Users can change this in the annotation preferences.
+	 */
+	public static final String HINT_ANNOTATION_TYPE = "org.eclipse.lsp4e.hint"; //$NON-NLS-1$
 
 	// LSP range attributes stored on markers to allow matching without computing
 	// document offsets
@@ -72,6 +88,9 @@ public class LSPDiagnosticsToMarkers implements Consumer<PublishDiagnosticsParam
 			// nothing to do
 		}
 	};
+
+	/** For how long a run of the job updates markers before it lets others change the workspace. */
+	private static final long MAX_JOB_RUN_NANOS = 100_000_000;
 
 	private final String languageServerId;
 	private final String markerType;
@@ -94,7 +113,7 @@ public class LSPDiagnosticsToMarkers implements Consumer<PublishDiagnosticsParam
 			String uri = diagnostics.getUri();
 			IResource resource = LSPEclipseUtils.findResourceFor(uri);
 			if (resource != null && resource.isAccessible()) {
-				updateMarkers(diagnostics, resource);
+				scheduleMarkersUpdate(diagnostics, resource);
 			} else {
 				for (final IEditorReference editorRef : LSPEclipseUtils.findOpenEditorsFor(LSPEclipseUtils.toUri(uri))) {
 					final ITextViewer textViewer = LSPEclipseUtils.getTextViewer(editorRef.getEditor(true));
@@ -138,91 +157,165 @@ public class LSPDiagnosticsToMarkers implements Consumer<PublishDiagnosticsParam
 		}
 	}
 
-	private WorkspaceJob updateMarkers(PublishDiagnosticsParams diagnostics, IResource resource) {
-		final var job = new WorkspaceJob("Update markers from diagnostics") { //$NON-NLS-1$
-			@Override
-			public boolean belongsTo(@Nullable Object family) {
-				return LanguageServerPlugin.FAMILY_UPDATE_MARKERS == family;
-			}
+	/**
+	 * The diagnostics to turn into markers, by resource, in the order in which they are. Only the last ones
+	 * published for a resource are of interest. Those of the resources that are open as a document come
+	 * first, as they do not wait for the others. Guarded by itself.
+	 */
+	private final LinkedHashMap<IResource, PublishDiagnosticsParams> pendingMarkerUpdates = new LinkedHashMap<>();
 
-			@Override
-			public IStatus runInWorkspace(@Nullable IProgressMonitor monitor) throws CoreException {
-				if (!resource.isAccessible()) {
-					return Status.OK_STATUS;
+	/**
+	 * Updates the markers of all resources with a single job. A job per resource takes a thread each only
+	 * to wait for the workspace, which exhausts the threads when a server reports thousands of files.
+	 */
+	private final WorkspaceJob updateMarkersJob = new WorkspaceJob("Update markers from diagnostics") { //$NON-NLS-1$
+		@Override
+		public boolean belongsTo(@Nullable Object family) {
+			return LanguageServerPlugin.FAMILY_UPDATE_MARKERS == family;
+		}
+
+		@Override
+		public IStatus runInWorkspace(@Nullable IProgressMonitor monitor) {
+			// resource changes are only notified, and others only get to change the workspace, once this
+			// returns, so not everything at once
+			final long start = System.nanoTime();
+			do {
+				if (monitor != null && monitor.isCanceled()) {
+					return Status.CANCEL_STATUS;
 				}
-
-				// Ensure that markers updates are not done in parallel
-				synchronized(resource) {
-					doRun();
-				}
-
-				return Status.OK_STATUS;
-			}
-
-			private void doRun() throws CoreException {
-				final var toDeleteMarkers = ArrayUtil
-						.asHashSet(resource.findMarkers(markerType, true, IResource.DEPTH_ZERO));
-				toDeleteMarkers
-						.removeIf(marker -> !Objects.equals(marker.getAttribute(LANGUAGE_SERVER_ID, ""), languageServerId)); //$NON-NLS-1$
-				final var newDiagnostics = new ArrayList<Diagnostic>();
-				final var toUpdate = new HashMap<IMarker, Diagnostic>();
-
-				// A language server can scan the whole project and generate diagnostics for files that are not currently open in the IDE
-				// (the markers will show up in the problem view). If so, need to open the document temporarily but be sure to release it
-				// when we're done
-				IDocument existingDocument = LSPEclipseUtils.getExistingDocument(resource);
-				final boolean hasDiagnostics = !diagnostics.getDiagnostics().isEmpty();
-				boolean temporaryLoadDocument = false;
-				IDocument document = existingDocument;
-				if (hasDiagnostics && document == null) {
-					final @Nullable URI resourceUri = LSPEclipseUtils.toUri(resource);
-					if (resourceUri != null && "file".equals(resourceUri.getScheme())) { //$NON-NLS-1$
-						temporaryLoadDocument = true;
-						document = LSPEclipseUtils.getDocument(resource);
+				final IResource resource;
+				final PublishDiagnosticsParams diagnostics;
+				synchronized (pendingMarkerUpdates) {
+					final var next = pendingMarkerUpdates.pollFirstEntry();
+					if (next == null) {
+						return Status.OK_STATUS;
 					}
+					resource = next.getKey();
+					diagnostics = next.getValue();
 				}
-				for (Diagnostic diagnostic : diagnostics.getDiagnostics()) {
-					IMarker associatedMarker = getExistingMarkerFor(document, diagnostic, toDeleteMarkers);
-					if (associatedMarker == null) {
-						newDiagnostics.add(diagnostic);
-					} else {
-						toDeleteMarkers.remove(associatedMarker);
-						toUpdate.put(associatedMarker, diagnostic);
-					}
-				}
-
 				try {
-					for (Diagnostic diagnostic : newDiagnostics) {
-						if (resource.exists()) {
-							Map<String, Object> markerAttributes = computeMarkerAttributes(document, diagnostic, resource);
-							resource.createMarker(markerType, markerAttributes);
-						}
+					final ISchedulingRule rule = resource.getWorkspace().getRuleFactory().markerRule(resource);
+					if (rule == null) {
+						updateMarkers(diagnostics, resource);
+					} else {
+						resource.getWorkspace().run(m -> updateMarkers(diagnostics, resource), rule,
+								IWorkspace.AVOID_UPDATE, monitor);
 					}
-					for (Entry<IMarker, Diagnostic> entry : toUpdate.entrySet()) {
-						IMarker marker = entry.getKey();
-						if (marker.exists()) {
-							Map<String, Object> markerAttributes = computeMarkerAttributes(document, entry.getValue(), resource);
-							updateMarker(markerAttributes, marker);
-						}
-					}
-					toDeleteMarkers.forEach(t -> {
-						try {
-							t.delete();
-						} catch (CoreException e) {
-							LanguageServerPlugin.logError(e);
-						}
-					});
-				} finally {
-					if (document != null && temporaryLoadDocument) {
-						FileBuffers.getTextFileBufferManager().disconnect(resource.getFullPath(), LocationKind.IFILE, new NullProgressMonitor());
-					}
+				} catch (OperationCanceledException e) {
+					return Status.CANCEL_STATUS;
+				} catch (CoreException | RuntimeException e) {
+					LanguageServerPlugin.logError(e);
+				}
+			} while (System.nanoTime() - start < MAX_JOB_RUN_NANOS);
+			synchronized (pendingMarkerUpdates) {
+				if (!pendingMarkerUpdates.isEmpty()) {
+					schedule();
 				}
 			}
-		};
-		job.setSystem(true);
-		job.setRule(resource.getWorkspace().getRuleFactory().markerRule(resource));
-		job.schedule();
-		return job;
+			return Status.OK_STATUS;
+		}
+	};
+
+	{
+		updateMarkersJob.setSystem(true);
+	}
+
+	private void scheduleMarkersUpdate(PublishDiagnosticsParams diagnostics, IResource resource) {
+		final boolean isDocument = LSPEclipseUtils.getExistingDocument(resource) != null;
+		synchronized (pendingMarkerUpdates) {
+			if (isDocument) {
+				pendingMarkerUpdates.putFirst(resource, diagnostics);
+			} else {
+				// which leaves a resource that waits already at its place
+				pendingMarkerUpdates.put(resource, diagnostics);
+			}
+		}
+		updateMarkersJob.schedule();
+	}
+
+	/**
+	 * Taken to update markers, as the jobs of several servers run at the same time, and may have to load
+	 * the same document for as long as they update the markers of its file.
+	 */
+	private static final Object MARKERS_UPDATE_LOCK = new Object();
+
+	private void updateMarkers(PublishDiagnosticsParams diagnostics, IResource resource) throws CoreException {
+		synchronized (MARKERS_UPDATE_LOCK) {
+			doUpdateMarkers(diagnostics, resource);
+		}
+	}
+
+	private void doUpdateMarkers(PublishDiagnosticsParams diagnostics, IResource resource) throws CoreException {
+		if (!resource.isAccessible()) {
+			return;
+		}
+		final var toDeleteMarkers = ArrayUtil
+				.asHashSet(resource.findMarkers(markerType, true, IResource.DEPTH_ZERO));
+		toDeleteMarkers
+				.removeIf(marker -> !Objects.equals(marker.getAttribute(LANGUAGE_SERVER_ID, ""), languageServerId)); //$NON-NLS-1$
+		final var newDiagnostics = new ArrayList<Diagnostic>();
+		final var toUpdate = new HashMap<IMarker, Diagnostic>();
+
+		// A language server can scan the whole project and generate diagnostics for files that are not currently open in the IDE
+		// (the markers will show up in the problem view). If so, need to open the document temporarily but be sure to release it
+		// when we're done
+		IDocument existingDocument = LSPEclipseUtils.getExistingDocument(resource);
+		final boolean hasDiagnostics = !diagnostics.getDiagnostics().isEmpty();
+		boolean temporaryLoadDocument = false;
+		IDocument document = existingDocument;
+		if (hasDiagnostics && document == null) {
+			final @Nullable URI resourceUri = LSPEclipseUtils.toUri(resource);
+			if (resourceUri != null && "file".equals(resourceUri.getScheme())) { //$NON-NLS-1$
+				temporaryLoadDocument = true;
+				document = LSPEclipseUtils.getDocument(resource);
+			}
+		}
+		for (Diagnostic diagnostic : diagnostics.getDiagnostics()) {
+			IMarker associatedMarker = getExistingMarkerFor(document, diagnostic, toDeleteMarkers);
+			if (associatedMarker == null) {
+				newDiagnostics.add(diagnostic);
+			} else {
+				toDeleteMarkers.remove(associatedMarker);
+				toUpdate.put(associatedMarker, diagnostic);
+			}
+		}
+
+		try {
+			for (Diagnostic diagnostic : newDiagnostics) {
+				if (resource.exists()) {
+					Map<String, Object> markerAttributes = computeMarkerAttributes(document, diagnostic, resource);
+					resource.createMarker(getMarkerType(diagnostic), markerAttributes);
+				}
+			}
+			for (Entry<IMarker, Diagnostic> entry : toUpdate.entrySet()) {
+				IMarker marker = entry.getKey();
+				if (marker.exists()) {
+					Map<String, Object> markerAttributes = computeMarkerAttributes(document, entry.getValue(), resource);
+					updateMarker(markerAttributes, marker);
+				}
+			}
+			toDeleteMarkers.forEach(t -> {
+				try {
+					t.delete();
+				} catch (CoreException e) {
+					LanguageServerPlugin.logError(e);
+				}
+			});
+		} finally {
+			if (document != null && temporaryLoadDocument) {
+				FileBuffers.getTextFileBufferManager().disconnect(resource.getFullPath(), LocationKind.IFILE, new NullProgressMonitor());
+			}
+		}
+	}
+
+	/**
+	 * A hint gets its own marker type, so that its annotation is not an info
+	 * annotation. A custom marker type stays the same for all severities.
+	 */
+	private String getMarkerType(Diagnostic diagnostic) {
+		return diagnostic.getSeverity() == DiagnosticSeverity.Hint && LS_DIAGNOSTIC_MARKER_TYPE.equals(markerType)
+				? LS_DIAGNOSTIC_HINT_MARKER_TYPE
+				: markerType;
 	}
 
 	protected void updateMarker(Map<String, Object> targetAttributes, IMarker marker) {
@@ -244,9 +337,10 @@ public class LSPDiagnosticsToMarkers implements Consumer<PublishDiagnosticsParam
 				continue;
 			}
 			try {
-				// Always require same server and same user-visible message
+				// Always require same server, same user-visible message and same marker type
 				if (!languageServerId.equals(marker.getAttribute(LANGUAGE_SERVER_ID))
-						|| !markerMessage.equals(marker.getAttribute(IMarker.MESSAGE))) {
+						|| !markerMessage.equals(marker.getAttribute(IMarker.MESSAGE))
+						|| !getMarkerType(diagnostic).equals(marker.getType())) {
 					continue;
 				}
 				if (document != null) {

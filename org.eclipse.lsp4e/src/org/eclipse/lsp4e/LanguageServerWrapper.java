@@ -24,6 +24,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.UncheckedIOException;
 import java.net.URI;
@@ -35,10 +36,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -46,6 +50,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -83,6 +88,7 @@ import org.eclipse.jface.text.IDocument;
 import org.eclipse.lsp4e.LanguageServersRegistry.LanguageServerDefinition;
 import org.eclipse.lsp4e.client.DefaultLanguageClient;
 import org.eclipse.lsp4e.internal.ArrayUtil;
+import org.eclipse.lsp4e.internal.AsyncOutputStream;
 import org.eclipse.lsp4e.internal.CancellationUtil;
 import org.eclipse.lsp4e.internal.DynamicRegistrationManager;
 import org.eclipse.lsp4e.internal.FileBufferListenerAdapter;
@@ -91,8 +97,10 @@ import org.eclipse.lsp4e.internal.files.FileSystemWatcherManager;
 import org.eclipse.lsp4e.logging.LoggingStreamConnectionProviderProxy;
 import org.eclipse.lsp4e.logging.LoggingUtils;
 import org.eclipse.lsp4e.logging.LoggingWriter;
+import org.eclipse.lsp4e.server.ProcessStreamConnectionProvider;
 import org.eclipse.lsp4e.server.StreamConnectionProvider;
 import org.eclipse.lsp4e.ui.Messages;
+import org.eclipse.lsp4e.ui.explorer.traces.TraceManager;
 import org.eclipse.lsp4j.ClientCapabilities;
 import org.eclipse.lsp4j.ClientInfo;
 import org.eclipse.lsp4j.DidChangeWatchedFilesParams;
@@ -106,6 +114,7 @@ import org.eclipse.lsp4j.InitializedParams;
 import org.eclipse.lsp4j.RegistrationParams;
 import org.eclipse.lsp4j.ServerCapabilities;
 import org.eclipse.lsp4j.ServerInfo;
+import org.eclipse.lsp4j.SetTraceParams;
 import org.eclipse.lsp4j.TextDocumentSyncKind;
 import org.eclipse.lsp4j.TextDocumentSyncOptions;
 import org.eclipse.lsp4j.UnregistrationParams;
@@ -115,6 +124,8 @@ import org.eclipse.lsp4j.WorkspaceFolder;
 import org.eclipse.lsp4j.WorkspaceFoldersChangeEvent;
 import org.eclipse.lsp4j.jsonrpc.Launcher;
 import org.eclipse.lsp4j.jsonrpc.MessageConsumer;
+import org.eclipse.lsp4j.jsonrpc.RemoteEndpoint;
+import org.eclipse.lsp4j.jsonrpc.json.StreamMessageConsumer;
 import org.eclipse.lsp4j.jsonrpc.messages.Message;
 import org.eclipse.lsp4j.services.LanguageClient;
 import org.eclipse.lsp4j.services.LanguageServer;
@@ -206,17 +217,26 @@ public class LanguageServerWrapper {
 		}
 	}
 
-	private static class LanguageServerContext {
+	private class LanguageServerContext {
 		final AtomicBoolean cancelled = new AtomicBoolean(false);
 
-		@Nullable Future<?> launcherFuture;
+		volatile @Nullable Future<?> launcherFuture;
 		@Nullable StreamConnectionProvider lspStreamProvider;
 		@Nullable LanguageServer languageServer;
 		@Nullable PrintWriter traceWriter;
+		@Nullable AsyncOutputStream outputStream;
+
+		/** Whether this connection is still listening to the server, without the lock of the wrapper. */
+		boolean isListening() {
+			final var future = launcherFuture;
+			return future != null && !future.isDone();
+		}
 
 		synchronized void close() {
-			if (languageServer != null) {
-				CompletableFuture<Object> shutdown = languageServer.shutdown();
+			final var server = languageServer;
+			// once the connection stopped listening, as after a crash, nothing could read the answer to shutdown
+			if (server != null && isListening()) {
+				CompletableFuture<Object> shutdown = server.shutdown();
 				try {
 					shutdown.get(5, TimeUnit.SECONDS);
 				} catch (InterruptedException ex) {
@@ -237,6 +257,18 @@ public class LanguageServerWrapper {
 				languageServer.exit();
 			}
 
+			final var stream = outputStream;
+			if (stream != null) {
+				// exit is only queued: let it be written before the server is stopped, but do not wait long for a
+				// server that does not read its input
+				try {
+					stream.awaitWritten(1, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+				stream.close();
+			}
+
 			if (lspStreamProvider != null) {
 				lspStreamProvider.stop();
 			}
@@ -245,6 +277,10 @@ public class LanguageServerWrapper {
 				traceWriter.close();
 			}
 
+			if (stopping && stoppingContext == this) {
+				stopping = false;
+				publishState();
+			}
 		}
 	}
 
@@ -256,6 +292,23 @@ public class LanguageServerWrapper {
 
 	private @Nullable CompletableFuture<@Nullable Void> initializeFuture;
 
+	private static final CopyOnWriteArrayList<LanguageServerStateListener> STATE_LISTENERS = new CopyOnWriteArrayList<>();
+	/** The state last notified to the {@link #STATE_LISTENERS}, guarded by {@code this}. */
+	private LanguageServerState publishedState = LanguageServerState.STOPPED;
+	/**
+	 * Set while a stop (requested explicitly via {@link #stop()} or after the idle timeout armed by
+	 * {@link #startStopTimerTask()}) is in progress, until {@link LanguageServerContext#close()} completes; read and
+	 * written from several threads, so {@code volatile}.
+	 */
+	private volatile boolean stopping;
+	/**
+	 * The context whose {@link LanguageServerContext#close()} is allowed to clear {@link #stopping} and publish the
+	 * resulting state; set by {@link #stop()} so that a slow, superseded close() from an earlier stop() cannot
+	 * overwrite the state of a later stop().
+	 */
+	private volatile @Nullable LanguageServerContext stoppingContext;
+	/** Delivers the state notifications one after the other, guarded by {@code this}. */
+	private CompletableFuture<@Nullable Void> stateNotifications = CompletableFuture.completedFuture(null);
 	private volatile @Nullable InitializeResult initializeResult;
 	private volatile @Nullable ServerInfo serverInfo;
 
@@ -269,11 +322,19 @@ public class LanguageServerWrapper {
 	private final ExecutorService listener;
 	private final ExecutorService cleaner;
 	private final ExecutorService errorProcessor;
+	/** The name of the thread writing to the server, see {@link AsyncOutputStream}. */
+	private final String writerThreadName;
 
 	private LanguageServerContext context = new LanguageServerContext();
 
 	private boolean initiallySupportsWorkspaceFolders = false;
 	private final IResourceChangeListener workspaceFolderUpdater = new WorkspaceFolderListener();
+	private final ProjectRelocationListener projectRelocationListener = new ProjectRelocationListener();
+
+	/** Set when a startup attempt begins, reset to -1 by each new one; see {@link #getStartupDurationMillis()}. */
+	private volatile long startRequestedAtMillis = -1;
+	/** Set when a startup attempt completes; see {@link #getStartupDurationMillis()}. */
+	private volatile long startedAtMillis = -1;
 
 	/**
 	 * Tracks the static and dynamically registered server capabilities; owns the
@@ -318,6 +379,7 @@ public class LanguageServerWrapper {
 		this.connectedDocuments = new HashMap<>();
 		String projectName = (project != null && !serverDefinition.isSingleton) ? ("@" + project.getName()) : "";  //$NON-NLS-1$//$NON-NLS-2$
 		final var formatPrefix = "LS-" + serverDefinition.id + projectName; //$NON-NLS-1$
+		this.writerThreadName = formatPrefix + "#writer"; //$NON-NLS-1$
 		final var dispatcherThreadNameFormat = formatPrefix + "#dispatcher"; //$NON-NLS-1$
 		this.dispatcher = Executors
 				.newSingleThreadExecutor(new ThreadFactoryBuilder().setNameFormat(dispatcherThreadNameFormat).build());
@@ -418,17 +480,28 @@ public class LanguageServerWrapper {
 	 */
 	private synchronized void start(boolean forceRestart) {
 		final var filesToReconnect = new HashMap<URI, IDocument>();
-		if (this.context.languageServer != null) {
+		// a launch that is not done yet is stopped too, or it would go on with the same context as the new
+		// one, and its failure would shut that down
+		if (this.context.languageServer != null || (forceRestart && isLaunching())) {
 			if ((isActive() || isLaunching()) && !forceRestart) {
 				return;
 			} else {
 				for (Entry<URI, DocumentContentSynchronizer> entry : this.connectedDocuments.entrySet()) {
-					filesToReconnect.put(entry.getKey(), entry.getValue().getDocument());
+					final IDocument document = entry.getValue().getDocument();
+					// the project of the document may have been relocated since it was connected
+					final URI currentUri = LSPEclipseUtils.toUri(document);
+					filesToReconnect.put(currentUri != null ? currentUri : entry.getKey(), document);
 				}
 				stop();
 			}
 		}
 		if (this.initializeFuture == null || forceRestart) {
+			// a restart overrides a stop still in progress on the previous context: let its close() complete
+			// without reporting STOPPED once it does
+			stopping = false;
+			TraceManager.getInstance().resetTracingConsumer(this);
+			startRequestedAtMillis = System.currentTimeMillis();
+			startedAtMillis = -1;
 			final URI rootURI = getRootURI();
 			final Job job = createInitializeLanguageServerJob();
 			final LanguageServerContext workingContext = context;
@@ -464,14 +537,24 @@ public class LanguageServerWrapper {
 						initParams.setRootPath(rootURI.getPath());
 					}
 
-					UnaryOperator<MessageConsumer> wrapper = consumer -> message -> {
-						logMessage(message);
-						consumer.consume(message);
-						final var lspStreamProvider = workingContext.lspStreamProvider;
-						final var languageServer = workingContext.languageServer;
-						if (lspStreamProvider != null && isActive() && languageServer != null) {
-							lspStreamProvider.handleMessage(message, languageServer, rootURI);
-						}
+					final AtomicInteger wrappedCount = new AtomicInteger();
+					UnaryOperator<MessageConsumer> wrapper = consumer -> {
+						// Launcher.Builder wraps the outgoing stream before constructing RemoteEndpoint,
+						// then wraps RemoteEndpoint for incoming messages.
+						final boolean sending = consumer instanceof StreamMessageConsumer
+								|| (!(consumer instanceof RemoteEndpoint) && wrappedCount.getAndIncrement() == 0);
+						return message -> {
+							logMessage(message, sending);
+							consumer.consume(message);
+							final var lspStreamProvider = workingContext.lspStreamProvider;
+							final var languageServer = workingContext.languageServer;
+							// not isActive(): its lock would be taken while sending, e.g. under the lock of the
+							// connected documents in connect(), while stop() takes the lock of the registrations
+							// under it, and capability queries the lock of the connected documents under that one
+							if (lspStreamProvider != null && workingContext.isListening() && languageServer != null) {
+								lspStreamProvider.handleMessage(message, languageServer, rootURI);
+							}
+						};
 					};
 					initParams.setWorkspaceFolders(getRelevantWorkspaceFolders());
 					final var lspStreamProvider = castNonNull(workingContext.lspStreamProvider);
@@ -480,11 +563,19 @@ public class LanguageServerWrapper {
 						workingContext.traceWriter = new PrintWriter(new LoggingWriter(serverDefinition.id));
 					}
 
+					// writes do not wait for the server to read them, see AsyncOutputStream
+					final OutputStream providerOutputStream = lspStreamProvider.getOutputStream();
+					if (providerOutputStream == null) {
+						throw new IllegalStateException("The connection to the language server " //$NON-NLS-1$
+								+ serverDefinition.label + " has no output stream"); //$NON-NLS-1$
+					}
+					final var outputStream = workingContext.outputStream = new AsyncOutputStream(
+							providerOutputStream, writerThreadName);
 					Launcher<LanguageServer> launcher = serverDefinition.createLauncherBuilder() //
 							.setLocalService(languageClient)//
 							.setRemoteInterface(serverDefinition.getServerInterface())//
 							.setInput(lspStreamProvider.getInputStream())//
-							.setOutput(lspStreamProvider.getOutputStream())//
+							.setOutput(outputStream)//
 							.setExecutorService(listener)//
 							.wrapMessages(wrapper)//
 							.traceMessages(workingContext.traceWriter)
@@ -514,6 +605,8 @@ public class LanguageServerWrapper {
 						initFuture.completeExceptionally(new ExecutionException(
 								"Unexpected language server termination: " + getFullErrorStream(), launchException)); //$NON-NLS-1$
 					}
+					// a server that terminates after it was initialized has failed too
+					publishState();
 				}, cleaner);
 				return initFuture;
 			}).thenAccept(res -> {
@@ -528,11 +621,13 @@ public class LanguageServerWrapper {
 				synchronized (workingContext) {
 					markInitializationProgress(workingContext);
 					castNonNull(workingContext.languageServer).initialized(new InitializedParams());
+					startedAtMillis = System.currentTimeMillis();
 				}
 			}).thenRun(() -> {
 				synchronized (workingContext) {
 					markInitializationProgress(workingContext);
 					FileBuffers.getTextFileBufferManager().addFileBufferListener(fileBufferListener);
+					projectRelocationListener.install();
 					// Register a workspace-level fallback listener to catch resource events for
 					// files not backed by buffers, if enabled for this server
 					if (resourceFallbackEnabled) {
@@ -562,11 +657,14 @@ public class LanguageServerWrapper {
 			currentInitializeFuture.thenRunAsync(() -> {
 				processErrorStream(castNonNull(workingContext.lspStreamProvider), l -> LanguageServerPlugin.getDefault().getLog().error(l), e -> {throw new UncheckedIOException(e);});
 			}, errorProcessor);
+			// asynchronously, as the thread completing it may be the one of a stage holding the lock of the context
+			currentInitializeFuture.whenCompleteAsync((result, error) -> publishState());
 
 			if (!currentInitializeFuture.isCompletedExceptionally()) {
 				job.schedule();
 			}
 		}
+		publishState();
 	}
 
 	private void markInitializationProgress(LanguageServerContext context) {
@@ -629,7 +727,10 @@ public class LanguageServerWrapper {
 				windowClientCapabilities,
 				castNonNull(context.lspStreamProvider).getExperimentalFeaturesPOJO()));
 		initParams.setClientInfo(getClientInfo(name));
-		initParams.setTrace(castNonNull(context.lspStreamProvider).getTrace(rootURI));
+		ServerTrace traceLevel = TraceManager.getInstance().getTraceLevel(serverDefinition.id);
+		String trace = traceLevel != ServerTrace.off ? traceLevel.name()
+				: castNonNull(context.lspStreamProvider).getTrace(rootURI);
+		initParams.setTrace(trace);
 
 		// no then...Async future here as we want this chain of operation to be sequential and "atomic"-ish
 		return castNonNull(context.languageServer).initialize(initParams);
@@ -665,6 +766,27 @@ public class LanguageServerWrapper {
 		return Adapters.adapt(context.lspStreamProvider, ProcessHandle.class);
 	}
 
+	/**
+	 * @return the command line used to start the current process of this language server instance,
+	 *         or {@code null} if it isn't a {@link ProcessStreamConnectionProvider} or hasn't started
+	 */
+	@Nullable
+	public List<String> getCurrentProcessCommandLine() {
+		ProcessStreamConnectionProvider provider = Adapters.adapt(context.lspStreamProvider,
+				ProcessStreamConnectionProvider.class);
+		return provider != null ? provider.getCommands() : null;
+	}
+
+	/**
+	 * @return how long the last startup attempt took (in milliseconds) once it has completed, or
+	 *         {@code -1} if the server has never started or is still starting
+	 */
+	public long getStartupDurationMillis() {
+		long requestedAt = startRequestedAtMillis;
+		long startedAt = startedAtMillis;
+		return requestedAt >= 0 && startedAt >= 0 ? startedAt - requestedAt : -1;
+	}
+
 	private ClientInfo getClientInfo(String name) {
 		String pluginVersion = Platform.getBundle(LanguageServerPlugin.PLUGIN_ID).getVersion().toString();
 		final var clientInfo = new ClientInfo(name, pluginVersion);
@@ -696,9 +818,19 @@ public class LanguageServerWrapper {
 			&& Boolean.TRUE.equals(serverCapabilities.getWorkspace().getWorkspaceFolders().getSupported());
 	}
 
-	private void logMessage(Message message) {
+	private void logMessage(Message message, boolean sending) {
 		if (LanguageServerPlugin.DEBUG) {
 			LanguageServerPlugin.logInfo(message.getClass().getSimpleName() + '\n' + message);
+		}
+		// Trace level is a server-definition-wide setting (see the "Server" detail panel), not
+		// tied to this particular instance/connection.
+		ServerTrace traceLevel = TraceManager.getInstance().getTraceLevel(serverDefinition.id);
+		if (traceLevel != ServerTrace.off) {
+			var tracingConsumer = TraceManager.getInstance().getTracingConsumer(this);
+			String traceString = tracingConsumer.log(message, sending, traceLevel);
+			if (traceString != null) {
+				TraceManager.getInstance().addTrace(this, traceString);
+			}
 		}
 	}
 
@@ -723,6 +855,72 @@ public class LanguageServerWrapper {
 		return this.initializeFuture != null && this.initializeFuture.isCompletedExceptionally();
 	}
 
+	/**
+	 * Returns the lifecycle state of the language server, without starting it.
+	 *
+	 * @return the state at present
+	 * @see #addStateListener(LanguageServerStateListener)
+	 * @since 0.21.0
+	 */
+	public synchronized LanguageServerState getState() {
+		if (stopping) {
+			return LanguageServerState.STOPPING;
+		}
+		final var initFuture = initializeFuture;
+		if (initFuture == null) {
+			return LanguageServerState.STOPPED;
+		}
+		if (!initFuture.isDone()) {
+			return LanguageServerState.STARTING;
+		}
+		// initialized, and the connection was not stopped: a connection that is not active terminated by itself
+		return initFuture.isCompletedExceptionally() || !isActive() ? LanguageServerState.FAILED
+				: LanguageServerState.RUNNING;
+	}
+
+	/**
+	 * Adds a listener notified when the {@link LanguageServerState} of any language server changes. Adding a listener
+	 * that is already added has no effect.
+	 *
+	 * @param listener
+	 *            the listener
+	 * @since 0.21.0
+	 */
+	public static void addStateListener(LanguageServerStateListener listener) {
+		STATE_LISTENERS.addIfAbsent(listener);
+	}
+
+	/**
+	 * Removes a listener added with {@link #addStateListener(LanguageServerStateListener)}.
+	 *
+	 * @param listener
+	 *            the listener
+	 * @since 0.21.0
+	 */
+	public static void removeStateListener(LanguageServerStateListener listener) {
+		STATE_LISTENERS.remove(listener);
+	}
+
+	/** Notifies the state listeners if the state changed since the last notification. */
+	private synchronized void publishState() {
+		final LanguageServerState oldState = publishedState;
+		final LanguageServerState newState = getState();
+		if (oldState == newState) {
+			return;
+		}
+		publishedState = newState;
+		stateNotifications = stateNotifications.thenRunAsync(() -> {
+			for (final LanguageServerStateListener stateListener : STATE_LISTENERS) {
+				try {
+					stateListener.stateChanged(this, oldState, newState);
+				} catch (RuntimeException e) {
+					// a failing listener neither keeps the others nor the later notifications from being delivered
+					LanguageServerPlugin.logError(e);
+				}
+			}
+		});
+	}
+
 	private void removeStopTimerTask() {
 		synchronized (timer) {
 			if (stopTimerTask != null) {
@@ -733,6 +931,8 @@ public class LanguageServerWrapper {
 	}
 
 	private void startStopTimerTask() {
+		stopping = true;
+		publishState();
 		synchronized (timer) {
 			if (stopTimerTask != null) {
 				stopTimerTask.cancel();
@@ -759,6 +959,11 @@ public class LanguageServerWrapper {
 	}
 
 	public synchronized void stop() {
+		if (getState() == LanguageServerState.STOPPED) {
+			return;
+		}
+		stopping = true;
+		publishState();
 		if (initializeFuture != null) {
 			initializeFuture.cancel(true);
 			initializeFuture = null;
@@ -767,8 +972,11 @@ public class LanguageServerWrapper {
 		LanguageServerContext contextToStop = context;
 		context = new LanguageServerContext();
 		contextToStop.cancelled.set(true);
+		stoppingContext = contextToStop;
+		TraceManager.getInstance().resetTracingConsumer(this);
 
 		shutdown(contextToStop);
+		publishState();
 	}
 
 	private void shutdown(LanguageServerContext workingContext) {
@@ -782,6 +990,8 @@ public class LanguageServerWrapper {
 
 		ResourcesPlugin.getWorkspace().removeResourceChangeListener(workspaceFolderUpdater);
 		ResourcesPlugin.getWorkspace().removeResourceChangeListener(watchedFilesListener);
+		ResourcesPlugin.getWorkspace().removeResourceChangeListener(projectRelocationListener);
+		projectRelocationListener.knownLocations.clear();
 
 		CompletableFuture.runAsync(workingContext::close);
 
@@ -892,6 +1102,10 @@ public class LanguageServerWrapper {
 	 */
 	private @Nullable CompletableFuture<LanguageServerWrapper> connect(URI uri, @Nullable IDocument document) {
 		removeStopTimerTask();
+		if (stopping) {
+			stopping = false;
+			publishState();
+		}
 		if (this.connectedDocuments.containsKey(uri)) {
 			return CompletableFuture.completedFuture(this);
 		}
@@ -1407,7 +1621,7 @@ public class LanguageServerWrapper {
 										&& isValid(wsFolder)) {
 							wsFolderEvent.getRemoved().add(wsFolder);
 						}
-						// TODO: handle renamed/moved (on filesystem)
+						// relocated projects are handled by ProjectRelocationListener
 					}
 					return delta.getResource().getType() == IResource.ROOT;
 				});
@@ -1479,6 +1693,120 @@ public class LanguageServerWrapper {
 			return wsFolder != null && wsFolder.getUri() != null && !wsFolder.getUri().isEmpty();
 		}
 
+	}
+
+	/**
+	 * Detects projects whose location changed while the project itself stayed the same, e.g. because it was
+	 * switched to another Git worktree, and announces the new location to the language server.
+	 */
+	private final class ProjectRelocationListener implements IResourceChangeListener {
+
+		private record ProjectLocation(URI uri, WorkspaceFolder folder) {
+		}
+
+		private final Map<IProject, ProjectLocation> knownLocations = new ConcurrentHashMap<>();
+
+		void install() {
+			knownLocations.clear();
+			for (final IProject project : ResourcesPlugin.getWorkspace().getRoot().getProjects()) {
+				updateLocation(project);
+			}
+			ResourcesPlugin.getWorkspace().addResourceChangeListener(this, IResourceChangeEvent.POST_CHANGE);
+		}
+
+		@Override
+		public void resourceChanged(final IResourceChangeEvent event) {
+			final IResourceDelta rootDelta = event.getDelta();
+			if (rootDelta == null) {
+				return;
+			}
+			final var relocated = new HashMap<IProject, WorkspaceFolder>();
+			for (final IResourceDelta delta : rootDelta.getAffectedChildren()) {
+				if (delta.getResource() instanceof IProject project) {
+					final WorkspaceFolder oldFolder = updateLocation(project);
+					if (oldFolder != null) {
+						relocated.put(project, oldFolder);
+					}
+				}
+			}
+			if (!relocated.isEmpty()) {
+				CompletableFuture.runAsync(() -> projectsRelocated(relocated)).exceptionally(ex -> {
+					LanguageServerPlugin.logError(ex);
+					return null;
+				});
+			}
+		}
+
+		/** @return the previous workspace folder of the project if its location changed, {@code null} otherwise */
+		private @Nullable WorkspaceFolder updateLocation(final IProject project) {
+			final URI uri = project.getLocationURI();
+			if (uri == null) {
+				knownLocations.remove(project);
+				return null;
+			}
+			final ProjectLocation known = knownLocations.get(project);
+			if (known != null && known.uri().equals(uri)) {
+				return null;
+			}
+			knownLocations.put(project, new ProjectLocation(uri, LSPEclipseUtils.toWorkspaceFolder(project)));
+			return known != null ? known.folder() : null;
+		}
+	}
+
+	private void projectsRelocated(final Map<IProject, WorkspaceFolder> oldFolders) {
+		final LanguageServer currentServer = context.languageServer;
+		if (currentServer == null || !isActive()) {
+			return;
+		}
+		if (supportsWorkspaceFolderCapability()) {
+			final var relevantFolders = getRelevantWorkspaceFolders();
+			final var event = new WorkspaceFoldersChangeEvent();
+			oldFolders.forEach((project, oldFolder) -> {
+				event.getRemoved().add(oldFolder);
+				final WorkspaceFolder newFolder = LSPEclipseUtils.toWorkspaceFolder(project);
+				if (project.isAccessible() && relevantFolders.contains(newFolder)) {
+					event.getAdded().add(newFolder);
+				}
+			});
+			currentServer.getWorkspaceService().didChangeWorkspaceFolders(new DidChangeWorkspaceFoldersParams(event));
+		} else if (initialProject != null && oldFolders.containsKey(initialProject)) {
+			// the root URI can only be changed by initializing the server again
+			restart();
+			return;
+		}
+		reconnectRelocatedDocuments(oldFolders.keySet());
+	}
+
+	/** Closes the connected documents of the given projects under their old URI and opens them under the current one. */
+	private void reconnectRelocatedDocuments(final Set<IProject> projects) {
+		final var relocated = new HashMap<URI, DocumentContentSynchronizer>();
+		synchronized (connectedDocuments) {
+			for (final var entry : List.copyOf(connectedDocuments.entrySet())) {
+				final IDocument document = entry.getValue().getDocument();
+				final IFile file = LSPEclipseUtils.getFile(document);
+				final URI newUri = LSPEclipseUtils.toUri(document);
+				if (file != null && projects.contains(file.getProject()) && newUri != null
+						&& !newUri.equals(entry.getKey())) {
+					connectedDocuments.remove(entry.getKey());
+					relocated.put(newUri, entry.getValue());
+				}
+			}
+		}
+		if (relocated.isEmpty()) {
+			return;
+		}
+		// not using disconnect(URI): it would release the file buffer and stop a server left without documents
+		relocated.values().forEach(synchronizer -> {
+			synchronizer.getDocument().removePrenotifiedDocumentListener(synchronizer);
+			synchronizer.documentClosed();
+		});
+		// sent through the dispatcher so that every didClose precedes the didOpen notifications
+		sendNotification(ls -> {
+			// connect() would start a server that was stopped in the meantime
+			if (isActive()) {
+				relocated.forEach((uri, synchronizer) -> connect(uri, synchronizer.getDocument()));
+			}
+		});
 	}
 
 	/**
@@ -1764,5 +2092,14 @@ public class LanguageServerWrapper {
 
 	public @Nullable LanguageClient getLanguageClient() {
 		return this.languageClient;
+	}
+
+	public void setTrace(ServerTrace trace) {
+		var server = context.languageServer;
+		if(server == null) {
+			return;
+		}
+		SetTraceParams params = new SetTraceParams(trace.name());
+		server.setTrace(params);
 	}
 }

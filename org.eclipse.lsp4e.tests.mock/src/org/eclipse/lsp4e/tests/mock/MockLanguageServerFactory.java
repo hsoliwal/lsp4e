@@ -12,16 +12,20 @@
 package org.eclipse.lsp4e.tests.mock;
 
 import java.io.OutputStream;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 import org.eclipse.lsp4j.ServerCapabilities;
+import org.eclipse.lsp4j.jsonrpc.messages.CancelParams;
 import org.eclipse.lsp4j.jsonrpc.messages.Message;
+import org.eclipse.lsp4j.jsonrpc.messages.NotificationMessage;
 
 /**
  * A factory which is used to create language server instances for test cases.
@@ -33,6 +37,8 @@ public class MockLanguageServerFactory {
 	};
 
 	private Supplier<ServerCapabilities> capabilities = MockLanguageServer::defaultServerCapabilities;
+
+	private volatile IntPredicate failToStart = start -> false;
 
 	private final List<MockLanguageServer> launchedServers = new CopyOnWriteArrayList<>();
 
@@ -54,7 +60,29 @@ public class MockLanguageServerFactory {
 	/**
 	 * The observed cancellation messages
 	 */
-	public final Collection<Message> cancellations = new ArrayList<>();
+	public final Collection<Message> cancellations = new CopyOnWriteArrayList<>();
+
+	/**
+	 * The methods of the observed requests, by request id
+	 */
+	public final Map<String, String> requestMethods = new ConcurrentHashMap<>();
+
+	/**
+	 * Holds back what the client writes to the servers launched from now on while it is closed, like servers that
+	 * do not read their input.
+	 */
+	public final OutputGate clientOutputGate = new OutputGate();
+
+	/**
+	 * Returns how many requests of the given method were cancelled.
+	 */
+	public long cancelledRequests(String method) {
+		return cancellations.stream()
+				.filter(message -> message instanceof NotificationMessage notification
+						&& notification.getParams() instanceof CancelParams params
+						&& method.equals(requestMethods.get(params.getId())))
+				.count();
+	}
 
 	/**
 	 * Pass a consumer which is called for each newly created LanguageServer. The
@@ -76,6 +104,22 @@ public class MockLanguageServerFactory {
 	 */
 	public void withCapabilities(Supplier<ServerCapabilities> capabilities) {
 		this.capabilities = capabilities;
+	}
+
+	/**
+	 * Makes starting the connection to a server fail, like a server that cannot be
+	 * connected to, for the starts the given predicate accepts. Starts are counted
+	 * from 0, in the order the connections start, and restarts count as starts.
+	 */
+	public void failToStart(IntPredicate start) {
+		this.failToStart = start;
+	}
+
+	/**
+	 * Whether the start with the given index fails.
+	 */
+	public boolean isFailingToStart(int start) {
+		return failToStart.test(start);
 	}
 
 	/**
