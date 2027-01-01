@@ -76,7 +76,8 @@ done
 equals_url="$url="
 equals_cache="$dir/.m2/wrapper/dists/apache-maven-3.9.9/899bb40b/bin"
 mkdir -p "$equals_cache"
-cp "$bin/mvn" "$equals_cache/mvn"
+# A dropped equals sign must not reuse the first cached launcher.
+mv "$bin/mvn" "$equals_cache/mvn"
 for ending in '\n' '\r\n' ''; do
   printf 'distributionUrl=%s%b' "$equals_url" "$ending" > "$props"
   [ "$(wrapper)" = cached ] || exit 1
