@@ -34,6 +34,7 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.lsp4e.server.StreamConnectionProvider;
 import org.eclipse.lsp4j.jsonrpc.Launcher;
 import org.eclipse.lsp4j.jsonrpc.messages.Message;
+import org.eclipse.lsp4j.jsonrpc.messages.RequestMessage;
 import org.eclipse.lsp4j.launch.LSPLauncher;
 import org.eclipse.lsp4j.services.LanguageClient;
 import org.eclipse.lsp4j.services.LanguageServer;
@@ -57,9 +58,21 @@ public class MockConnectionProvider implements StreamConnectionProvider {
 	private static ExecutorService testRunner = Executors
 			.newCachedThreadPool(Thread.ofVirtual().name("MockLanguageServerListener-", 1).factory());
 
+	/**
+	 * The factory of the test that created this provider. A language server of an
+	 * earlier test can stop after the next test has started, and then it must not
+	 * count in the factory of the next test.
+	 */
+	private final MockLanguageServerFactory owner = factory;
+	private volatile boolean started;
+
 	@Override
 	public void start() throws IOException {
-		factory.connectionProviderStartCounter.incrementAndGet();
+		final int start = owner.connectionProviderStartCounter.getAndIncrement();
+		if (owner.isFailingToStart(start)) {
+			throw new IOException("mock connection refused");
+		}
+		started = true;
 
 		Pipe serverOutputToClientInput = Pipe.open();
 		Pipe clientOutputToServerInput = Pipe.open();
@@ -68,12 +81,13 @@ public class MockConnectionProvider implements StreamConnectionProvider {
 		InputStream serverInputStream = Channels.newInputStream(clientOutputToServerInput.source());
 		OutputStream serverOutputStream = Channels.newOutputStream(serverOutputToClientInput.sink());
 
-		var server = factory.create(serverOutputStream);
+		var server = owner.create(serverOutputStream);
 
 		Launcher<LanguageClient> launcher = LSPLauncher.createServerLauncher(server, serverInputStream,
 				serverOutputStream, testRunner, Function.identity());
 		clientInputStream = Channels.newInputStream(serverOutputToClientInput.source());
-		clientOutputStream = Channels.newOutputStream(clientOutputToServerInput.sink());
+		clientOutputStream = owner.clientOutputGate
+				.wrap(Channels.newOutputStream(clientOutputToServerInput.sink()));
 		listener = launcher.startListening();
 		server.setRemoteProxy(launcher.getRemoteProxy());
 
@@ -101,7 +115,14 @@ public class MockConnectionProvider implements StreamConnectionProvider {
 
 	@Override
 	public void stop() {
-		factory.connectionProviderStopCounter.incrementAndGet();
+		// LanguageServerWrapper can stop a provider two times: when a stop cancels the
+		// initialization, the initialization shuts down the context again. Count only
+		// the first stop of a started provider.
+		if (!started) {
+			return;
+		}
+		started = false;
+		owner.connectionProviderStopCounter.incrementAndGet();
 
 		streams.forEach(t -> {
 			try {
@@ -122,8 +143,11 @@ public class MockConnectionProvider implements StreamConnectionProvider {
 
 	@Override
 	public void handleMessage(Message message, LanguageServer languageServer, @Nullable URI rootURI) {
+		if (message instanceof RequestMessage request) {
+			owner.requestMethods.put(request.getId(), request.getMethod());
+		}
 		if (message.toString().contains("cancelRequest")) {
-			factory.cancellations.add(message);
+			owner.cancellations.add(message);
 		}
 		StreamConnectionProvider.super.handleMessage(message, languageServer, rootURI);
 	}

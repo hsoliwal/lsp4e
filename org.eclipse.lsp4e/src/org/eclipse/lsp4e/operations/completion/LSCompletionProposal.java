@@ -1,5 +1,5 @@
 /*******************************************************************************
- * Copyright (c) 2016, 2024 Red Hat Inc. and others.
+ * Copyright (c) 2016, 2026 Red Hat Inc. and others.
  * This program and the accompanying materials are made
  * available under the terms of the Eclipse Public License 2.0
  * which is available at https://www.eclipse.org/legal/epl-2.0/
@@ -147,7 +147,6 @@ public class LSCompletionProposal
 		this.languageServerWrapper = languageServerWrapper;
 		this.initialOffset = offset;
 		this.currentOffset = offset;
-		this.bestOffset = getPrefixCompletionStart(document, offset);
 		this.isIncomplete = isIncomplete;
 		if (defaults != null) {
 			if (item.getInsertTextFormat() == null) {
@@ -159,13 +158,17 @@ public class LSCompletionProposal
 			if (item.getInsertTextMode() == null) {
 				item.setInsertTextMode(defaults.getInsertTextMode());
 			}
-			String textEditText = item.getTextEditText();
-			if (textEditText != null && defaults.getEditRange() != null) {
+			if (item.getTextEdit() == null && defaults.getEditRange() != null) {
+				// per LSP 3.17, the label is used as text when no textEditText is provided
+				final String itemTextEditText = item.getTextEditText();
+				final String textEditText = itemTextEditText != null ? itemTextEditText : item.getLabel();
 				item.setTextEdit(defaults.getEditRange().map(
 					range -> Either.forLeft(new TextEdit(range, textEditText)),
 					insertReplaceRange -> Either.forRight(new InsertReplaceEdit(textEditText, insertReplaceRange.getInsert(), insertReplaceRange.getReplace()))));
 			}
 		}
+		// must be computed after item defaults are applied as it depends on the item's text edit
+		this.bestOffset = getPrefixCompletionStart(document, offset);
 	}
 
 	protected LSCompletionProposal(LSCompletionProposal p) {
@@ -469,58 +472,95 @@ public class LSCompletionProposal
 		return completionOffset;
 	}
 
-	protected void apply(IDocument document, char trigger, int stateMask, int offset) {
+	/**
+	 * Computes the edit this proposal applies when accepted at the given offset, without modifying the
+	 * document or this proposal's item.
+	 */
+	private TextEdit computeTextEdit(IDocument document, int offset) throws BadLocationException {
 		String insertText = null;
 		Either<TextEdit, InsertReplaceEdit> eitherTextEdit = item.getTextEdit();
 		TextEdit textEdit = null;
 		if (eitherTextEdit != null) {
 			if(eitherTextEdit.isLeft()) {
-				textEdit = eitherTextEdit.getLeft();
+				TextEdit itemTextEdit = eitherTextEdit.getLeft();
+				textEdit = new TextEdit(copy(itemTextEdit.getRange()), itemTextEdit.getNewText());
 			} else {
 				// trick to partially support the new InsertReplaceEdit from LSP 3.16. Reuse previously code for TextEdit.
 				InsertReplaceEdit insertReplaceEdit = eitherTextEdit.getRight();
-				textEdit = new TextEdit(insertReplaceEdit.getInsert(), insertReplaceEdit.getNewText());
+				textEdit = new TextEdit(copy(insertReplaceEdit.getInsert()), insertReplaceEdit.getNewText());
 			}
 		}
-		try {
-			if (textEdit == null) {
-				insertText = getInsertText();
-				textEdit = new TextEdit(LSPEclipseUtils.toRange(bestOffset, offset, document), insertText);
-			} else if (offset > initialOffset) {
-				// characters were added after completion was activated
-				int shift = offset - initialOffset;
-				textEdit.getRange().getEnd().setCharacter(textEdit.getRange().getEnd().getCharacter() + shift);
+		if (textEdit == null) {
+			insertText = getInsertText();
+			textEdit = new TextEdit(LSPEclipseUtils.toRange(bestOffset, offset, document), insertText);
+		} else if (offset > initialOffset) {
+			// characters were added after completion was activated
+			int shift = offset - initialOffset;
+			textEdit.getRange().getEnd().setCharacter(textEdit.getRange().getEnd().getCharacter() + shift);
+		}
+		{ // workaround https://github.com/Microsoft/vscode/issues/17036
+			Position start = textEdit.getRange().getStart();
+			Position end = textEdit.getRange().getEnd();
+			if (start.getLine() > end.getLine() || (start.getLine() == end.getLine() && start.getCharacter() > end.getCharacter())) {
+				textEdit.getRange().setEnd(start);
+				textEdit.getRange().setStart(end);
 			}
-			{ // workaround https://github.com/Microsoft/vscode/issues/17036
-				Position start = textEdit.getRange().getStart();
-				Position end = textEdit.getRange().getEnd();
-				if (start.getLine() > end.getLine() || (start.getLine() == end.getLine() && start.getCharacter() > end.getCharacter())) {
-					textEdit.getRange().setEnd(start);
-					textEdit.getRange().setStart(end);
-				}
+		}
+		{ // allow completion items to be wrong with a too wide range
+			Position documentEnd = LSPEclipseUtils.toPosition(document.getLength(), document);
+			Position textEditEnd = textEdit.getRange().getEnd();
+			if (documentEnd.getLine() < textEditEnd.getLine()
+				|| (documentEnd.getLine() == textEditEnd.getLine() && documentEnd.getCharacter() < textEditEnd.getCharacter())) {
+				textEdit.getRange().setEnd(documentEnd);
 			}
-			{ // allow completion items to be wrong with a too wide range
-				Position documentEnd = LSPEclipseUtils.toPosition(document.getLength(), document);
-				Position textEditEnd = textEdit.getRange().getEnd();
-				if (documentEnd.getLine() < textEditEnd.getLine()
-					|| (documentEnd.getLine() == textEditEnd.getLine() && documentEnd.getCharacter() < textEditEnd.getCharacter())) {
-					textEdit.getRange().setEnd(documentEnd);
-				}
-			}
+		}
 
-			if (insertText != null) {
-				// try to reuse existing characters after completion location
-				int shift = offset - bestOffset;
-				int commonSize = 0;
-				final int insertTextLength = insertText.length();
-				while (commonSize < insertTextLength - shift
-					&& document.getLength() > offset + commonSize
-					&& Character.toLowerCase(document.getChar(bestOffset + shift + commonSize)) == Character.toLowerCase(insertText.charAt(commonSize + shift))) {
-					commonSize++;
-				}
-				textEdit.getRange().getEnd().setCharacter(textEdit.getRange().getEnd().getCharacter() + commonSize);
+		if (insertText != null) {
+			// try to reuse existing characters after completion location
+			int shift = offset - bestOffset;
+			int commonSize = 0;
+			final int insertTextLength = insertText.length();
+			while (commonSize < insertTextLength - shift
+				&& document.getLength() > offset + commonSize
+				&& Character.toLowerCase(document.getChar(bestOffset + shift + commonSize)) == Character.toLowerCase(insertText.charAt(commonSize + shift))) {
+				commonSize++;
 			}
-			insertText = textEdit.getNewText();
+			textEdit.getRange().getEnd().setCharacter(textEdit.getRange().getEnd().getCharacter() + commonSize);
+		}
+		return textEdit;
+	}
+
+	private static Range copy(Range range) {
+		return new Range(new Position(range.getStart().getLine(), range.getStart().getCharacter()),
+				new Position(range.getEnd().getLine(), range.getEnd().getCharacter()));
+	}
+
+	/**
+	 * Returns the edit this proposal would apply if accepted at the given offset: its range and the text
+	 * that replaces it, with any snippet expanded. Neither the document nor this proposal is modified.
+	 */
+	public TextEdit getEffectiveEdit(ITextViewer viewer, int offset) throws BadLocationException {
+		TextEdit textEdit = computeTextEdit(document, offset);
+		if (item.getInsertTextFormat() == InsertTextFormat.Snippet) {
+			int insertionOffset = LSPEclipseUtils.toOffset(textEdit.getRange().getStart(), document);
+			textEdit.setNewText(expandSnippet(viewer, textEdit.getNewText(), insertionOffset));
+		}
+		return textEdit;
+	}
+
+	/**
+	 * Expands the given snippet as it would be inserted at the given offset of this proposal's document,
+	 * resolving variables against the given viewer, and returns the resulting plain text.
+	 */
+	public String expandSnippet(ITextViewer viewer, String snippet, int insertionOffset) {
+		this.viewer = viewer;
+		return new CompletionSnippetParser(document, snippet, insertionOffset, this::getVariableValue).parse();
+	}
+
+	private void apply(IDocument document, int offset) {
+		try {
+			TextEdit textEdit = computeTextEdit(document, offset);
+			String insertText = textEdit.getNewText();
 			Map<String, List<LinkedPosition>> regions = Collections.emptyMap();
 			int insertionOffset = LSPEclipseUtils.toOffset(textEdit.getRange().getStart(), document);
 			if (item.getInsertTextMode() == InsertTextMode.AdjustIndentation || item.getInsertTextMode() == null) {
@@ -594,7 +634,7 @@ public class LSCompletionProposal
 				Command command = item.getCommand();
 				ServerCapabilities serverCapabilities = languageServerWrapper.getServerCapabilities();
 				ExecuteCommandOptions provider = serverCapabilities == null ? null : serverCapabilities.getExecuteCommandProvider();
-				if (provider != null && provider.getCommands().contains(command.getCommand())) {
+				if (provider != null && provider.getCommands() != null && provider.getCommands().contains(command.getCommand())) {
 					languageServerWrapper.execute(ls -> ls.getWorkspaceService()
 							.executeCommand(new ExecuteCommandParams(command.getCommand(), command.getArguments())));
 				} else {
@@ -858,7 +898,13 @@ public class LSCompletionProposal
 		try {
 			String documentFilter = getDocumentFilter(offset);
 			if (!documentFilter.isEmpty()) {
-				return !(isIncomplete && currentOffset != initialOffset) && CompletionProposalTools.isSubstringFoundOrderedInString(documentFilter, getFilterString());
+				if (isIncomplete && currentOffset != initialOffset) {
+					return false;
+				}
+				if (isIncomplete && item.getTextEdit() != null) {
+					return isReplacedTextMatched(documentFilter, offset);
+				}
+				return CompletionProposalTools.isSubstringFoundOrderedInString(documentFilter, getFilterString());
 			} else if (item.getTextEdit() != null) {
 				return offset == LSPEclipseUtils.toOffset(getTextEditRange().getStart(), document);
 			}
@@ -868,23 +914,41 @@ public class LSCompletionProposal
 		return true;
 	}
 
+	/**
+	 * For an item of an incomplete list with a text edit, the server tells which
+	 * text the item replaces: from the start of the edit range to the cursor. All of
+	 * that text must match the filter text, and non-contiguous matches must start at
+	 * a word start of the filter text. The document filter is only the longest end
+	 * of that text that matches. Without this check, after "na" an item "pub(crate)"
+	 * stays in the list, because "a" is in "crate". The server computes a new
+	 * incomplete list for each typed character, so the check does not hide an item
+	 * that the server sends for the typed word. Complete lists keep the old filter.
+	 *
+	 * @param documentFilter the document filter at {@code offset}, not empty
+	 */
+	private boolean isReplacedTextMatched(String documentFilter, int offset) {
+		// With a text edit, bestOffset is the start of the edit range
+		return documentFilter.length() == offset - bestOffset
+				&& CompletionProposalTools.isFoundFromWordStart(documentFilter, getFilterString());
+	}
+
 	@Override
 	public void apply(ITextViewer viewer, char trigger, int stateMask, int offset) {
 		this.viewer = viewer;
 		final var doc = viewer.getDocument();
 		if (doc != null) {
-			apply(doc, trigger, stateMask, offset);
+			apply(doc, offset);
 		}
 	}
 
 	@Override
 	public void apply(IDocument document, char trigger, int offset) {
-		apply(document, trigger, 0, offset);
+		apply(document, offset);
 	}
 
 	@Override
 	public void apply(IDocument document) {
-		apply(document, Character.MIN_VALUE, 0, bestOffset);
+		apply(document, bestOffset);
 	}
 
 	@Override
